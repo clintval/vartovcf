@@ -118,7 +118,7 @@ pub enum Entry<'a> {
         position: u64,
         /// Whether the record has no ALT allele.
         reference_only: bool,
-        /// What finishes the record's AF, as its writer encoded it, empty without an ALT allele.
+        /// What finishes the record's DP_N and AF, as its writer encoded it.
         finish: &'a [u8],
         /// The VCF line.
         line: &'a [u8],
@@ -224,7 +224,7 @@ impl RecordSorter {
     }
 
     /// Adds a record's VCF line under the call it makes, ranked against the call's other records,
-    /// with the bytes of what finishes its AF, empty for a record without an ALT allele.
+    /// with the bytes of what finishes its DP_N and AF.
     pub fn push(
         &mut self,
         call: SortKey,

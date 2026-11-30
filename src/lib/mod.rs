@@ -6,7 +6,8 @@ use anyhow::Result;
 use csv::{Reader, ReaderBuilder, StringRecord};
 use log::{debug, info, warn};
 use proglog::ProgLogBuilder;
-use std::collections::{BTreeMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, VecDeque};
 use std::error;
 use std::fmt::Debug;
 use std::io::{Read, Write};
@@ -1087,6 +1088,8 @@ impl Sink<'_> {
             count_n,
             max_lag: self.max_lag,
             held: VecDeque::new(),
+            held_front: 0,
+            due: BinaryHeap::new(),
             no_calls: BTreeMap::new(),
             finished: Vec::new(),
         };
@@ -1152,6 +1155,8 @@ struct Writer<'w> {
     count_n: bool,
     max_lag: u64,
     held: VecDeque<Held>,
+    held_front: u64,
+    due: BinaryHeap<Reverse<(u64, u64)>>,
     no_calls: BTreeMap<u64, PerSample>,
     finished: Vec<u8>,
     end: u64,
@@ -1224,10 +1229,13 @@ impl Writer<'_> {
                     [i32::missing(); SAMPLES]
                 };
                 stamp(line, b"SITE_DP", &site_dp, &mut self.line);
-                let finish = (self.count_n && !finish.is_empty())
+                let finish = self
+                    .count_n
                     .then(|| Finish::decode(finish, AF_GATED_LABELS));
                 match finish {
                     Some(finish) if finish.counted_at > self.position => {
+                        let order = self.held_front + self.held.len() as u64;
+                        self.due.push(Reverse((finish.counted_at, order)));
                         self.held.push_back(Held {
                             line: std::mem::take(&mut self.line),
                             finish: Some(finish),
@@ -1320,6 +1328,7 @@ impl Writer<'_> {
             }
             self.walk.at(position);
             self.position = position;
+            self.settle(position)?;
             self.fill()?;
         }
         Ok(true)
@@ -1425,24 +1434,23 @@ impl Writer<'_> {
     /// writes the waiting lines up to the first still waiting, and forgets the N bases no record
     /// at `position` or after can need.
     fn settle(&mut self, position: u64) -> Result<(), String> {
-        for index in 0..self.held.len() {
-            let Some(finish) = self.held[index]
+        while let Some(&Reverse((counted_at, order))) = self.due.peek()
+            && counted_at < position
+        {
+            self.due.pop();
+            let index = (order - self.held_front) as usize;
+            let finish = self.held[index]
                 .finish
-                .take_if(|finish| finish.counted_at < position)
-            else {
-                continue;
-            };
-            let no_calls = self
-                .no_calls
-                .get(&finish.counted_at)
-                .copied()
-                .unwrap_or_default();
+                .take()
+                .expect("A due line waits to be finished!");
+            let no_calls = self.no_calls.get(&counted_at).copied().unwrap_or_default();
             std::mem::swap(&mut self.line, &mut self.held[index].line);
             self.finish(&finish, &no_calls);
             std::mem::swap(&mut self.line, &mut self.held[index].line);
         }
         while self.held.front().is_some_and(|held| held.finish.is_none()) {
             let held = self.held.pop_front().expect("A held line is at the front!");
+            self.held_front += 1;
             self.output
                 .write_all(&held.line)
                 .map_err(|error| format!("Could not write the output: {error}!"))?;
