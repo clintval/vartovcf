@@ -280,6 +280,9 @@ pub struct Site {
     /// Whether, without a row labeled Complex, the reads add up to more than the most depth of a
     /// row counted there in some sample, which VarDict's counts should not do.
     pub exceeds_depth: bool,
+    /// The most depth of a row counted there beyond the reads of `site_dp`: the N bases VarDict's
+    /// `-K` adds to DP, which no allele's reads count, or 0 without a row.
+    pub no_calls: PerSample,
 }
 
 impl Site {
@@ -291,6 +294,7 @@ impl Site {
         depth: [0; SAMPLES],
         site_dp: [0; SAMPLES],
         exceeds_depth: false,
+        no_calls: [0; SAMPLES],
     };
 }
 
@@ -344,6 +348,20 @@ impl Walk {
         }
     }
 
+    /// Whether the position's reads are only a reference-only row's REF reads, with nothing spanning
+    /// it, and the row's depth exceeds them in some sample: only the N calls VarDict's `-K` adds to
+    /// DP make up the difference there.
+    pub fn has_n_calls(&self) -> bool {
+        let Some(row) = &self.counted else {
+            return false;
+        };
+        !row.any_complex
+            && self.by_end.is_empty()
+            && (0..SAMPLES).all(|sample| row.alt_reads[sample] == 0)
+            && (0..SAMPLES)
+                .any(|sample| row.depth[sample] > row.ref_forward[sample] + row.ref_reverse[sample])
+    }
+
     /// What is known at the position the walk is at.
     pub fn site(&self) -> Site {
         match (&self.counted, self.by_end.is_empty()) {
@@ -355,6 +373,7 @@ impl Walk {
                     depth: row.depth,
                     site_dp: [0; SAMPLES],
                     exceeds_depth: false,
+                    no_calls: [0; SAMPLES],
                 };
                 for sample in 0..SAMPLES {
                     let reads = row.ref_forward[sample]
@@ -367,6 +386,7 @@ impl Walk {
                         site.exceeds_depth |= reads > row.max_depth[sample];
                         reads
                     };
+                    site.no_calls[sample] = (row.max_depth[sample] - site.site_dp[sample]).max(0);
                     site.ref_forward[sample] += row.inserted_forward[sample];
                     site.ref_reverse[sample] += row.inserted_reverse[sample];
                 }
@@ -379,6 +399,7 @@ impl Walk {
                 depth: self.reads,
                 site_dp: self.reads,
                 exceeds_depth: false,
+                no_calls: [0; SAMPLES],
             },
             (None, true) => Site::NO_READS,
         }
@@ -537,6 +558,44 @@ mod tests {
             site_dps(&rows, 5..=11),
             vec![300, 300, 100, 100, 300, 300, 0]
         );
+    }
+
+    #[test]
+    fn test_no_calls_are_the_depth_beyond_the_reads_counted_at_a_position() {
+        let rows = [
+            call(5, "C", "A", "C/A", 104, 70, 20),
+            call(5, "C", "T", "C/T", 104, 70, 10),
+            call(6, "CA", "C", "-1", 50, 40, 6),
+            call(7, "A", "A", "A/A", 49, 40, 0),
+        ];
+        let rows: Vec<&[TumorOnlyVariant]> = rows.iter().map(std::slice::from_ref).collect();
+        let no_calls: Vec<i32> = walk(&rows, 4..=8)
+            .iter()
+            .map(|site| site.no_calls[0])
+            .collect();
+        assert_eq!(no_calls, vec![0, 4, 0, 4, 0]);
+    }
+
+    #[test]
+    fn test_n_calls_are_seen_only_at_a_lone_reference_only_row_with_depth_beyond_its_reads() {
+        let rows = [
+            call(5, "C", "C", "C/C", 52, 50, 0),
+            call(6, "C", "A", "C/A", 60, 50, 6),
+            call(7, "CA", "C", "-1", 40, 30, 5),
+            call(8, "A", "A", "A/A", 45, 40, 0),
+            call(10, "T", "T", "T/T", 30, 30, 0),
+        ];
+        let rows: Vec<&[TumorOnlyVariant]> = rows.iter().map(std::slice::from_ref).collect();
+        let mut walk = Walk::default();
+        let mut seen = Vec::new();
+        for position in 4..=10 {
+            walk.at(position);
+            for row in rows.iter().filter(|row| Counts::of(row).0 == position) {
+                walk.add(&Counts::of(row).1);
+            }
+            seen.push(walk.has_n_calls());
+        }
+        assert_eq!(seen, vec![false, true, false, false, false, false, false]);
     }
 
     #[test]

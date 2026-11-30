@@ -71,6 +71,34 @@ impl LowSupportLongInsertion {
     }
 }
 
+/// The FILTER labels that can hold only below an AF.
+pub const AF_GATED_LABELS: &[&str] = &[
+    HOMOPOLYMER_INDEL,
+    TANDEM_REPEAT_INDEL,
+    SAME_READ_POSITION,
+    STRAND_BIAS,
+    LOW_AF,
+];
+
+/// A FILTER label a call fails by every value but its AF, which fails it only below `max_af`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Gate {
+    /// The label.
+    pub label: &'static str,
+    /// The AF the call must be below to fail the label, or `None` when its AF does not matter.
+    pub max_af: Option<f32>,
+}
+
+impl Gate {
+    /// A label whose AF does not matter.
+    fn always(label: &'static str) -> Self {
+        Gate {
+            label,
+            max_af: None,
+        }
+    }
+}
+
 /// The thresholds of the FILTER labels to apply; a label without a threshold is not applied.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct FilterThresholds {
@@ -255,6 +283,17 @@ impl FilterThresholds {
     /// when they were asked: none without reads of an ALT allele, and none from a value that is
     /// missing.
     pub fn labels(&self, variant: &TumorOnlyVariant, reads: ReadEvidence) -> Vec<&'static str> {
+        let af = variant.af_value();
+        self.gates(variant, reads)
+            .into_iter()
+            .filter(|gate| gate.max_af.is_none_or(|max_af| af < max_af))
+            .map(|gate| gate.label)
+            .collect()
+    }
+
+    /// Return the FILTER labels a call fails by every value but its AF, each with the AF it must be
+    /// below to fail, so a label can be cleared once the AF is known to be higher.
+    pub fn gates(&self, variant: &TumorOnlyVariant, reads: ReadEvidence) -> Vec<Gate> {
         let mut labels = Vec::new();
         if !variant.has_alt_reads() {
             return labels;
@@ -263,13 +302,13 @@ impl FilterThresholds {
             .near_read_end
             .is_some_and(|min_mean_dist| variant.mean_dist_to_read_end_value() < min_mean_dist)
         {
-            labels.push(NEAR_READ_END);
+            labels.push(Gate::always(NEAR_READ_END));
         }
         if self
             .low_mean_mapq
             .is_some_and(|min_mean_mapq| variant.mean_mapq_value() < min_mean_mapq)
         {
-            labels.push(LOW_MEAN_MAPQ);
+            labels.push(Gate::always(LOW_MEAN_MAPQ));
         }
         if let (Some(copies), Some(unit_length)) = (
             variant.repeat_unit_copies_value(),
@@ -277,25 +316,27 @@ impl FilterThresholds {
         ) {
             let length_change = variant.ref_allele.len().abs_diff(variant.alt_allele.len());
             let is_one_unit_indel = unit_length > 0 && length_change == unit_length as usize;
-            let af = variant.af_value();
-            let below = |max_af: Option<f32>| max_af.is_none_or(|max_af| af < max_af);
             if is_one_unit_indel
                 && unit_length == 1
                 && self
                     .homopolymer_indel
                     .is_some_and(|min_copies| copies >= min_copies)
-                && below(self.homopolymer_indel_max_af)
             {
-                labels.push(HOMOPOLYMER_INDEL);
+                labels.push(Gate {
+                    label: HOMOPOLYMER_INDEL,
+                    max_af: self.homopolymer_indel_max_af,
+                });
             }
             if is_one_unit_indel
                 && unit_length > 1
                 && self
                     .tandem_repeat_indel
                     .is_some_and(|min_copies| copies >= min_copies)
-                && below(self.tandem_repeat_indel_max_af)
             {
-                labels.push(TANDEM_REPEAT_INDEL);
+                labels.push(Gate {
+                    label: TANDEM_REPEAT_INDEL,
+                    max_af: self.tandem_repeat_indel_max_af,
+                });
             }
         }
         if self
@@ -304,58 +345,60 @@ impl FilterThresholds {
                 variant.mean_mismatches_value() > max_mean_mismatches
             })
         {
-            labels.push(HIGH_MEAN_MISMATCHES);
+            labels.push(Gate::always(HIGH_MEAN_MISMATCHES));
         }
-        if self.same_read_position.is_some_and(|max_af| {
-            variant.alt_depth >= 2
-                && variant.alt_read_pos_varies_value() == 0
-                && variant.af_value() < max_af
-        }) {
-            labels.push(SAME_READ_POSITION);
+        if let Some(max_af) = self.same_read_position
+            && variant.alt_depth >= 2
+            && variant.alt_read_pos_varies_value() == 0
+        {
+            labels.push(Gate {
+                label: SAME_READ_POSITION,
+                max_af: Some(max_af),
+            });
         }
         if self.strand_bias.is_some_and(|max_p| {
-            self.strand_bias_max_af
-                .is_none_or(|max_af| variant.af_value() < max_af)
-                && self
-                    .strand_bias_min_odds_ratio
-                    .is_none_or(|min_odds_ratio| strand_odds_ratio_exceeds(variant, min_odds_ratio))
+            self.strand_bias_min_odds_ratio
+                .is_none_or(|min_odds_ratio| strand_odds_ratio_exceeds(variant, min_odds_ratio))
                 && variant.strand_bias_fisher_p_value() < max_p
         }) {
-            labels.push(STRAND_BIAS);
+            labels.push(Gate {
+                label: STRAND_BIAS,
+                max_af: self.strand_bias_max_af,
+            });
         }
-        if self
-            .low_af
-            .is_some_and(|min_af| variant.af_value() < min_af)
-        {
-            labels.push(LOW_AF);
+        if let Some(min_af) = self.low_af {
+            labels.push(Gate {
+                label: LOW_AF,
+                max_af: Some(min_af),
+            });
         }
         if self
             .low_qmean
             .is_some_and(|min_qmean| variant.qmean_value() < min_qmean)
         {
-            labels.push(LOW_QMEAN);
+            labels.push(Gate::always(LOW_QMEAN));
         }
         if self.low_dp.is_some_and(|min_dp| variant.depth < min_dp) {
-            labels.push(LOW_DP);
+            labels.push(Gate::always(LOW_DP));
         }
         if self.low_hicnt.is_some_and(|min_hicnt| {
             let hicnt = variant.hicnt_value();
             !hicnt.is_missing() && hicnt < min_hicnt
         }) {
-            labels.push(LOW_HICNT);
+            labels.push(Gate::always(LOW_HICNT));
         }
         if let (Some(min_hicnt), Some(recount)) = (self.foreign_clip_support_floor(), reads.recount)
             && self.recounts(variant)
             && recount.supporting() < min_hicnt
         {
-            labels.push(FOREIGN_CLIP_SUPPORT);
+            labels.push(Gate::always(FOREIGN_CLIP_SUPPORT));
         }
         if self
             .low_support_long_insertion
             .is_some_and(|rule| rule.tests(variant))
             && reads.spanning.is_none_or(|spanning| spanning == 0)
         {
-            labels.push(LOW_SUPPORT_LONG_INSERTION);
+            labels.push(Gate::always(LOW_SUPPORT_LONG_INSERTION));
         }
         labels
     }

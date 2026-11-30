@@ -345,15 +345,24 @@ List the mutations with their reference 3-mer and ALT reads:
 bcftools query -i 'ALT!="."' -f '%CHROM\t%POS\t%REF\t%ALT\t%CONTEXT_3mer[\t%AD{1}]\n' "calls.g.vcf.gz"
 ```
 
+## Allele Frequency
+
+FORMAT `AF` is `AD[1]` over `DP`, except when VarDict ran with `-K`, which adds `N` calls to `DP`.
+Every record then carries FORMAT `DP_N`, the `N` calls counted where VarDict counted its row, and `AF` is `AD[1]` over `DP` minus `DP_N`, never below `AD[1]`, so it is the same with or without `-K`.
+`DP` keeps VarDict's count, and `GT` and the FILTER labels held to an `AF` follow `AF`.
+
+vartovcf finds `-K` in VarDict's pileup (`-p`) output: at a position whose only row is reference-only, with no deletion, MNV or Complex call spanning it, `DP` exceeds the REF reads only by `N` calls.
+Without `-K`, or without pileup output, `DP_N` is missing (`.`), never 0, as nothing was measured.
+
 ## HTSJDK Tools
 
 On MNVs and other Complex calls, `AD[0]` is missing (`.`), as VarDict also counts reads carrying part of the ALT as REF there.
 This is valid VCF, but HTSJDK, and so fgbio, GATK and Picard, drops a sample's whole `AD` when any of its values is `.`.
-Before such a tool, fill `AD[0]` with `DP` minus `AD[1]`, at least 0, so `AD[1]` over the sum of `AD` is still `AF`:
+Before such a tool, fill `AD[0]` with `AF`'s denominator, `AD[1]` over `AF` rounded, or `DP` when `AF` is 0, minus `AD[1]`, at least 0, so `AD[1]` over the sum of `AD` is still `AF`:
 
 ```bash
 bcftools view "calls.vcf.gz" \
-  | awk 'BEGIN{FS=OFS="\t"} !/^#/{a=d=0; n=split($9,k,":"); for(i=1;i<=n;i++){if(k[i]=="AD")a=i; if(k[i]=="DP")d=i} for(s=10;s<=NF;s++){m=split($s,v,":"); if(a && v[a]~/^\.,/){r=v[d]-substr(v[a],3); v[a]=(r>0?r:0) substr(v[a],2); $s=v[1]; for(i=2;i<=m;i++)$s=$s":"v[i]}}} 1' \
+  | awk 'BEGIN{FS=OFS="\t"} !/^#/{a=d=f=0; n=split($9,k,":"); for(i=1;i<=n;i++){if(k[i]=="AD")a=i; if(k[i]=="DP")d=i; if(k[i]=="AF")f=i} for(s=10;s<=NF;s++){m=split($s,v,":"); if(a && v[a]~/^\.,/){x=substr(v[a],3); t=(f && v[f]>0 ? int(x/v[f]+0.5) : v[d]); r=t-x; v[a]=(r>0?r:0) substr(v[a],2); $s=v[1]; for(i=2;i<=m;i++)$s=$s":"v[i]}}} 1' \
   | bcftools view -Oz -W -o "calls.htsjdk.vcf.gz"
 ```
 
