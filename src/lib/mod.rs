@@ -1157,7 +1157,7 @@ struct Writer<'w> {
     held: VecDeque<Held>,
     held_front: u64,
     due: BinaryHeap<Reverse<(u64, u64)>>,
-    no_calls: BTreeMap<u64, PerSample>,
+    no_calls: BTreeMap<u64, Option<PerSample>>,
     finished: Vec<u8>,
     end: u64,
     position: u64,
@@ -1243,7 +1243,7 @@ impl Writer<'_> {
                     }
                     Some(finish) => {
                         let no_calls = self.no_calls_at(finish.counted_at);
-                        self.finish(&finish, &no_calls);
+                        self.finish(&finish, no_calls);
                         self.emit()?;
                     }
                     None => self.emit()?,
@@ -1307,8 +1307,10 @@ impl Writer<'_> {
                 self.first_over_depth = Some(format!("{}:{}", self.contig, self.position));
             }
         }
-        if self.count_n && site.no_calls.iter().any(|&no_calls| no_calls > 0) {
-            self.no_calls.insert(self.position, site.no_calls);
+        if self.count_n && !site.no_calls_measured {
+            self.no_calls.insert(self.position, None);
+        } else if self.count_n && site.no_calls.iter().any(|&no_calls| no_calls > 0) {
+            self.no_calls.insert(self.position, Some(site.no_calls));
         }
         if !self.wrote_record {
             self.fill()?;
@@ -1365,7 +1367,7 @@ impl Writer<'_> {
             ref_reverse: site.ref_reverse[0],
             ..TumorOnlyVariant::default()
         };
-        let dp_n = if self.count_n {
+        let dp_n = if self.count_n && site.no_calls_measured {
             site.no_calls
         } else {
             [i32::missing(); SAMPLES]
@@ -1393,18 +1395,26 @@ impl Writer<'_> {
         Ok(())
     }
 
-    /// The N bases VarDict counted at a position the walk is at or has passed, in each sample.
-    fn no_calls_at(&self, position: u64) -> PerSample {
+    /// The N bases VarDict counted at a position the walk is at or has passed, in each sample, or
+    /// `None` where VarDict's rows do not account for its depth.
+    fn no_calls_at(&self, position: u64) -> Option<PerSample> {
         if position == self.position {
-            self.walk.site().no_calls
+            let site = self.walk.site();
+            site.no_calls_measured.then_some(site.no_calls)
         } else {
-            self.no_calls.get(&position).copied().unwrap_or_default()
+            self.no_calls
+                .get(&position)
+                .copied()
+                .unwrap_or(Some([0; SAMPLES]))
         }
     }
 
     /// Writes these N calls as the FORMAT DP_N of the record in the line held, one per sample, and
-    /// finishes its AF without them.
-    fn finish(&mut self, finish: &Finish, no_calls: &[i32]) {
+    /// finishes its AF without them; without them, DP_N stays missing and AF is left as it is.
+    fn finish(&mut self, finish: &Finish, no_calls: Option<PerSample>) {
+        let Some(no_calls) = no_calls else {
+            return;
+        };
         stamp(
             &self.line,
             b"DP_N",
@@ -1412,7 +1422,7 @@ impl Writer<'_> {
             &mut self.finished,
         );
         std::mem::swap(&mut self.line, &mut self.finished);
-        if let Some(depths) = finish.depths(no_calls) {
+        if let Some(depths) = finish.depths(&no_calls) {
             finish.apply(&self.line, &depths, &mut self.finished);
             std::mem::swap(&mut self.line, &mut self.finished);
         }
@@ -1443,9 +1453,9 @@ impl Writer<'_> {
                 .finish
                 .take()
                 .expect("A due line waits to be finished!");
-            let no_calls = self.no_calls.get(&counted_at).copied().unwrap_or_default();
+            let no_calls = self.no_calls_at(counted_at);
             std::mem::swap(&mut self.line, &mut self.held[index].line);
-            self.finish(&finish, &no_calls);
+            self.finish(&finish, no_calls);
             std::mem::swap(&mut self.line, &mut self.held[index].line);
         }
         while self.held.front().is_some_and(|held| held.finish.is_none()) {
