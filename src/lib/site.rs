@@ -73,7 +73,8 @@ pub struct Counts {
     /// Whether VarDict labels the row Complex, as it overcounts such a row's REF reads.
     pub complex: bool,
     /// Whether the row's counts leave the depth at its position unaccounted for: an insertion, a
-    /// call VarDict labels Complex or a symbolic allele, whose reads VarDict counts apart from DP.
+    /// call VarDict labels Complex whose REF and ALT differ in length, or a symbolic allele, whose
+    /// reads VarDict counts apart from DP. An MNV, which VarDict also labels Complex, does not.
     pub unclosed: bool,
     /// The last base past the position that a deletion's or MNV's REF covers, or 0 for any other
     /// row. A `<DEL>` VarDict found in the reads' alignments, without split or discordant reads,
@@ -117,7 +118,8 @@ impl Counts {
         let counts = Counts {
             complex: call.variant_type == "Complex",
             unclosed: inserted
-                || call.variant_type == "Complex"
+                || (call.variant_type == "Complex"
+                    && call.ref_allele.len() != call.alt_allele.len())
                 || call.alt_allele.starts_with('<'),
             span_to: if span_to > position { span_to } else { 0 },
             ref_forward: each(|call| call.ref_forward),
@@ -296,7 +298,8 @@ pub struct Site {
     /// `-K` adds to DP, which no allele's reads count, or 0 without a row.
     pub no_calls: PerSample,
     /// Whether `no_calls` is measured: VarDict's rows there account for its depth, as no insertion,
-    /// Complex call or symbolic allele is counted there and no call spans it, or no read covers it.
+    /// Complex call other than an MNV or symbolic allele is counted there and no call spans it, or
+    /// no read covers it.
     pub no_calls_measured: bool,
 }
 
@@ -624,13 +627,18 @@ mod tests {
             call(7, "CAG", "C", "-2", 60, 50, 6),
             call(9, "G", "G", "G/G", 60, 54, 0),
             call(10, "T", "T", "T/T", 58, 57, 0),
+            call(11, "GA", "TT", "GA/TT", 50, 40, 8),
+            call(13, "AC", "GTT", "AC/GTT", 50, 40, 8),
         ];
         let rows: Vec<&[TumorOnlyVariant]> = rows.iter().map(std::slice::from_ref).collect();
-        let measured: Vec<bool> = walk(&rows, 5..=10)
+        let measured: Vec<bool> = walk(&rows, 5..=13)
             .iter()
             .map(|site| site.no_calls_measured)
             .collect();
-        assert_eq!(measured, vec![true, false, true, true, false, true]);
+        assert_eq!(
+            measured,
+            vec![true, false, true, true, false, true, true, false, false]
+        );
     }
 
     #[test]

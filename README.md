@@ -350,7 +350,7 @@ bcftools query -i 'ALT!="."' -f '%CHROM\t%POS\t%REF\t%ALT\t%CONTEXT_3mer[\t%AD{1
 FORMAT `AF` is `AD[1]` over `DP`, except when VarDict ran with `-K`, which adds `N` calls to `DP`.
 Every record then carries FORMAT `DP_N`, the `N` calls counted where VarDict counted its row, and `AF` is `AD[1]` over `DP` minus `DP_N`, never below `AD[1]`, so it matches a run without `-K` wherever VarDict's rows account for every other read.
 `DP` keeps VarDict's count, and `GT` and the FILTER labels held to an `AF` follow `AF`.
-Where VarDict's rows do not account for `DP`, as where it counted an insertion, a Complex call or a symbolic allele or a call spans the position, `DP_N` is missing and `AF` stays `AD[1]` over `DP`, as VarDict's counts there differ from `DP` by more than `N` calls.
+Where VarDict's rows do not account for `DP`, as where it counted an insertion, a Complex call other than an MNV or a symbolic allele or a call spans the position, `DP_N` is missing and `AF` stays `AD[1]` over `DP`, as VarDict's counts there differ from `DP` by more than `N` calls.
 
 vartovcf finds `-K` in VarDict's pileup (`-p`) output: at a position whose only row is reference-only, with no deletion, MNV or Complex call spanning it, `DP` exceeds the REF reads only by `N` calls.
 Without `-K`, or without pileup output, `DP_N` is missing (`.`), never 0, as nothing was measured.
