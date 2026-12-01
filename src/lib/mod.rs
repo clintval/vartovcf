@@ -6,6 +6,8 @@ use anyhow::Result;
 use csv::{Reader, ReaderBuilder, StringRecord};
 use log::{debug, info, warn};
 use proglog::ProgLogBuilder;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, VecDeque};
 use std::error;
 use std::fmt::Debug;
 use std::io::{Read, Write};
@@ -15,7 +17,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::fai::{fasta_contigs_to_vcf_header, fasta_path_to_vcf_header};
 use crate::fill::{Bed, BedLayout, Fill, parse_segment, read_bed};
-use crate::filter::FilterThresholds;
+use crate::filter::{AF_GATED_LABELS, FilterThresholds};
+use crate::finish::Finish;
 use crate::mnv::{Clusters, Fold, LeakRate, LeakyMnvFix, Merged, Rule, fold_partials};
 use crate::normalize::{Normalized, normalize};
 use crate::output::{Index, Output};
@@ -25,13 +28,14 @@ use crate::record::TumorNormalVariant;
 use crate::record::TumorOnlyVariant;
 use crate::record::{sv_call, tumor_normal_fisher_p_value, tumor_normal_header, tumor_only_header};
 use crate::reference::Reference;
-use crate::site::{Counts, PerSample, SAMPLES, Walk};
+use crate::site::{Counts, PerSample, SAMPLES, Walk, vardict_position};
 use crate::sort::{Entry, Rank, RecordSorter, Row, RowSorter, SortKey, resolve_tmp_dir};
 use crate::vcf::{GenotypeAllele, Numeric, Record, RecordWriter, header_bytes};
 
 pub mod fai;
 pub mod fill;
 pub mod filter;
+pub mod finish;
 pub mod fisher;
 pub mod hicnt;
 pub mod io;
@@ -372,6 +376,9 @@ fn convert<I: Read>(
         folds: FoldCounts::default(),
         bed,
         counts: Vec::new(),
+        finish: Vec::new(),
+        max_lag: 0,
+        n_calls: Some(RecordSorter::for_counts(tmp_dir)?),
         rows: match options.fix_leaky_mnv {
             Some(_) => Some(RowSorter::new(tmp_dir)?),
             None => None,
@@ -478,10 +485,18 @@ fn convert<I: Read>(
             spans.rows, rule.min_length, rule.min_hicnt, spans.spanned
         );
     }
+    let Some(count_n) = sink.counts_n_calls(&|| signal() != 0)? else {
+        return Ok(None);
+    };
+    if count_n {
+        info!(
+            "VarDict counted N calls in DP (its -K): FORMAT DP_N counts them where VarDict counted each record's row, and AF leaves them out."
+        );
+    }
     output
         .write_all(&header_text)
         .map_err(|error| format!("Could not write the output: {error}!"))?;
-    let Some(fills) = sink.write(output, options.fill_gvcf, &|| signal() != 0)? else {
+    let Some(fills) = sink.write(output, options.fill_gvcf, count_n, &|| signal() != 0)? else {
         return Ok(None);
     };
     if options.fill_gvcf {
@@ -529,6 +544,9 @@ struct Sink<'r> {
     folds: FoldCounts,
     bed: Option<Bed>,
     counts: Vec<u8>,
+    finish: Vec<u8>,
+    max_lag: u64,
+    n_calls: Option<RecordSorter>,
     rows: Option<RowSorter>,
     progress: proglog::ProgLog,
 }
@@ -669,6 +687,34 @@ impl Sink<'_> {
             reads,
             ..extras
         };
+        self.finish.clear();
+        let var = &written[0];
+        {
+            let af = var.af_value();
+            let gates = if self.filters.any() && var.has_alt_reads() {
+                self.filters
+                    .gates(var, extras.reads)
+                    .into_iter()
+                    .filter_map(|gate| {
+                        let max_af = gate.max_af.filter(|&max_af| af < max_af)?;
+                        Some((gate.label, max_af))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let counted_at = vardict_position(row);
+            self.max_lag = self.max_lag.max(var.start.saturating_sub(counted_at));
+            Finish {
+                counted_at,
+                samples: written
+                    .iter()
+                    .map(|call| (call.alt_depth, call.depth))
+                    .collect(),
+                gates,
+            }
+            .encode(&mut self.finish);
+        }
         let Some(record) = build_record(&mut self.records, &written, status, self.filters, extras)?
         else {
             return Ok(false);
@@ -677,7 +723,7 @@ impl Sink<'_> {
         self.line.clear();
         record.write(&mut self.line)?;
         let rank = Rank::new(region, calls, row);
-        self.sorter.push(key, rank, &self.line)?;
+        self.sorter.push(key, rank, &self.finish, &self.line)?;
         self.progress.record();
         Ok(true)
     }
@@ -808,6 +854,7 @@ impl Sink<'_> {
         let missing = [i32::missing(); SAMPLES];
         let extras = Extras {
             site_dp: &missing[..samples],
+            dp_n: &missing[..samples],
             ..Extras::default()
         };
         for (row, fold) in folds.into_iter().enumerate() {
@@ -891,6 +938,7 @@ impl Sink<'_> {
         let missing = [i32::missing(); SAMPLES];
         let extras = Extras {
             site_dp: &missing[..calls.len()],
+            dp_n: &missing[..calls.len()],
             ..Extras::default()
         };
         self.add_record(calls, &normalized, status, extras, region, &calls[0])?;
@@ -913,6 +961,9 @@ impl Sink<'_> {
         counts.encode(&mut self.counts);
         self.sorter
             .push_counts(rid, position, region, &self.counts)?;
+        if let Some(n_calls) = &mut self.n_calls {
+            n_calls.push_counts(rid, position, region, &self.counts)?;
+        }
         Ok(())
     }
 
@@ -952,12 +1003,60 @@ impl Sink<'_> {
         Ok(())
     }
 
+    /// Whether VarDict ran with `-K`, which adds N calls to DP: true once a position's only reads are
+    /// a reference-only row's REF reads, with nothing spanning it, and its depth exceeds them, which
+    /// VarDict's counts do not otherwise allow. Only pileup (`-p`) output writes such rows. Walks
+    /// VarDict's counts in position order, stopping at the first such position; returns `None` when
+    /// `stop` asked the run to stop first.
+    fn counts_n_calls(&mut self, stop: &dyn Fn() -> bool) -> Result<Option<bool>, String> {
+        let Some(sorter) = self.n_calls.take() else {
+            return Ok(Some(false));
+        };
+        let mut entries = sorter.entries()?;
+        let mut walk = Walk::default();
+        let mut locus = None;
+        let mut first_region = None;
+        while let Some(entry) = entries.next_entry()? {
+            if stop() {
+                return Ok(None);
+            }
+            let Entry::Counts {
+                rid,
+                position,
+                region,
+                counts,
+            } = entry
+            else {
+                continue;
+            };
+            if locus != Some((rid, position)) {
+                if walk.has_n_calls() {
+                    return Ok(Some(true));
+                }
+                if locus.is_none_or(|(last, _)| last != rid) {
+                    walk = Walk::default();
+                }
+                walk.at(position);
+                locus = Some((rid, position));
+                first_region = None;
+            }
+            if first_region.is_none_or(|first| first == region) {
+                first_region = Some(region);
+                walk.add(&Counts::decode(counts));
+            }
+        }
+        Ok(Some(walk.has_n_calls()))
+    }
+
     /// Writes the sorted records to the output, returning how many positions were filled, or `None`
-    /// when `stop` asked the run to stop first.
+    /// when `stop` asked the run to stop first. With `count_n`, VarDict ran with `-K`, and each
+    /// record's AF leaves out the N calls counted where VarDict counted its row, which FORMAT DP_N
+    /// counts.
     fn write(
         self,
         output: &mut Output,
         fill_gvcf: bool,
+        count_n: bool,
         stop: &dyn Fn() -> bool,
     ) -> Result<Option<FillCounts>, Box<dyn error::Error>> {
         let mut entries = self.sorter.entries()?;
@@ -986,6 +1085,13 @@ impl Sink<'_> {
             overlaps: 0,
             first_overlap: None,
             collapses: Collapses::default(),
+            count_n,
+            max_lag: self.max_lag,
+            held: VecDeque::new(),
+            held_front: 0,
+            due: BinaryHeap::new(),
+            no_calls: BTreeMap::new(),
+            finished: Vec::new(),
         };
         while let Some(entry) = entries.next_entry()? {
             if stop() || !writer.entry(entry)? {
@@ -1022,6 +1128,11 @@ impl Sink<'_> {
 /// POS, missing outside every VarDict region, and with `--fill-gvcf` each position of a region
 /// without a reference-only record gets one. Where regions overlap, a position's counts are taken
 /// from the first region that counted a row there.
+///
+/// When VarDict ran with `-K`, each record gets FORMAT DP_N, the N calls counted where VarDict
+/// counted its row, and its AF is finished without them. That position can lie past its POS, so
+/// records wait in order until the walk has passed it; the N calls of the positions behind the
+/// walk are kept as far back as normalization moved a record's POS past where VarDict counted it.
 struct Writer<'w> {
     records: RecordWriter,
     reference: Reference,
@@ -1041,6 +1152,13 @@ struct Writer<'w> {
     overlaps: usize,
     first_overlap: Option<String>,
     collapses: Collapses,
+    count_n: bool,
+    max_lag: u64,
+    held: VecDeque<Held>,
+    held_front: u64,
+    due: BinaryHeap<Reverse<(u64, u64)>>,
+    no_calls: BTreeMap<u64, Option<PerSample>>,
+    finished: Vec<u8>,
     end: u64,
     position: u64,
     counts_region: Option<u64>,
@@ -1069,6 +1187,7 @@ impl Writer<'_> {
             self.position = position;
             self.counts_region = None;
             self.wrote_record = false;
+            self.settle(position)?;
         }
         match entry {
             Entry::Region {
@@ -1096,6 +1215,7 @@ impl Writer<'_> {
             }
             Entry::Record {
                 reference_only,
+                finish,
                 line,
                 ..
             } => {
@@ -1108,8 +1228,26 @@ impl Writer<'_> {
                 } else {
                     [i32::missing(); SAMPLES]
                 };
-                stamp(line, &site_dp, &mut self.line);
-                self.write_line()?;
+                stamp(line, b"SITE_DP", &site_dp, &mut self.line);
+                let finish = self
+                    .count_n
+                    .then(|| Finish::decode(finish, AF_GATED_LABELS));
+                match finish {
+                    Some(finish) if finish.counted_at > self.position => {
+                        let order = self.held_front + self.held.len() as u64;
+                        self.due.push(Reverse((finish.counted_at, order)));
+                        self.held.push_back(Held {
+                            line: std::mem::take(&mut self.line),
+                            finish: Some(finish),
+                        });
+                    }
+                    Some(finish) => {
+                        let no_calls = self.no_calls_at(finish.counted_at);
+                        self.finish(&finish, no_calls);
+                        self.emit()?;
+                    }
+                    None => self.emit()?,
+                }
             }
             Entry::Collapsed {
                 position,
@@ -1139,6 +1277,7 @@ impl Writer<'_> {
         self.end = 0;
         self.vardict_end = 0;
         self.position = 0;
+        self.no_calls.clear();
         Ok(())
     }
 
@@ -1149,7 +1288,11 @@ impl Writer<'_> {
             return Ok(true);
         }
         self.leave_position()?;
-        self.fill_gap(self.position + 1, self.end)
+        if !self.fill_gap(self.position + 1, self.end)? {
+            return Ok(false);
+        }
+        self.settle(u64::MAX)?;
+        Ok(true)
     }
 
     /// Finishes the position it is at, filling it when no record was written there.
@@ -1157,11 +1300,17 @@ impl Writer<'_> {
         if self.position == 0 {
             return Ok(());
         }
-        if self.walk.site().exceeds_depth {
+        let site = self.walk.site();
+        if site.exceeds_depth {
             self.over_depth += 1;
             if self.first_over_depth.is_none() {
                 self.first_over_depth = Some(format!("{}:{}", self.contig, self.position));
             }
+        }
+        if self.count_n && !site.no_calls_measured {
+            self.no_calls.insert(self.position, None);
+        } else if self.count_n && site.no_calls.iter().any(|&no_calls| no_calls > 0) {
+            self.no_calls.insert(self.position, Some(site.no_calls));
         }
         if !self.wrote_record {
             self.fill()?;
@@ -1181,6 +1330,7 @@ impl Writer<'_> {
             }
             self.walk.at(position);
             self.position = position;
+            self.settle(position)?;
             self.fill()?;
         }
         Ok(true)
@@ -1217,9 +1367,15 @@ impl Writer<'_> {
             ref_reverse: site.ref_reverse[0],
             ..TumorOnlyVariant::default()
         };
+        let dp_n = if self.count_n && site.no_calls_measured {
+            site.no_calls
+        } else {
+            [i32::missing(); SAMPLES]
+        };
         let extras = Extras {
             context: context.as_deref(),
             site_dp: &site.site_dp[..1],
+            dp_n: &dp_n[..1],
             ..Extras::default()
         };
         let calls = std::slice::from_ref(&call);
@@ -1230,12 +1386,87 @@ impl Writer<'_> {
         record.push_info_string("GVCF_FILL", site.fill.as_str())?;
         self.line.clear();
         record.write(&mut self.line)?;
-        self.write_line()?;
+        self.emit()?;
         match site.fill {
             Fill::Rows => self.fills.rows += 1,
             Fill::Spanned => self.fills.spanned += 1,
             Fill::NoReads => self.fills.no_reads += 1,
         }
+        Ok(())
+    }
+
+    /// The N bases VarDict counted at a position the walk is at or has passed, in each sample, or
+    /// `None` where VarDict's rows do not account for its depth.
+    fn no_calls_at(&self, position: u64) -> Option<PerSample> {
+        if position == self.position {
+            let site = self.walk.site();
+            site.no_calls_measured.then_some(site.no_calls)
+        } else {
+            self.no_calls
+                .get(&position)
+                .copied()
+                .unwrap_or(Some([0; SAMPLES]))
+        }
+    }
+
+    /// Writes these N calls as the FORMAT DP_N of the record in the line held, one per sample, and
+    /// finishes its AF without them; without them, DP_N stays missing and AF is left as it is.
+    fn finish(&mut self, finish: &Finish, no_calls: Option<PerSample>) {
+        let Some(no_calls) = no_calls else {
+            return;
+        };
+        stamp(
+            &self.line,
+            b"DP_N",
+            &no_calls[..finish.samples.len()],
+            &mut self.finished,
+        );
+        std::mem::swap(&mut self.line, &mut self.finished);
+        if let Some(depths) = finish.depths(&no_calls) {
+            finish.apply(&self.line, &depths, &mut self.finished);
+            std::mem::swap(&mut self.line, &mut self.finished);
+        }
+    }
+
+    /// Writes the line held, or queues it behind the records still waiting for their counts.
+    fn emit(&mut self) -> Result<(), String> {
+        if self.held.is_empty() {
+            return self.write_line();
+        }
+        self.held.push_back(Held {
+            line: std::mem::take(&mut self.line),
+            finish: None,
+        });
+        Ok(())
+    }
+
+    /// Finishes each waiting record VarDict counted before `position`, which the walk has passed,
+    /// writes the waiting lines up to the first still waiting, and forgets the N bases no record
+    /// at `position` or after can need.
+    fn settle(&mut self, position: u64) -> Result<(), String> {
+        while let Some(&Reverse((counted_at, order))) = self.due.peek()
+            && counted_at < position
+        {
+            self.due.pop();
+            let index = (order - self.held_front) as usize;
+            let finish = self.held[index]
+                .finish
+                .take()
+                .expect("A due line waits to be finished!");
+            let no_calls = self.no_calls_at(counted_at);
+            std::mem::swap(&mut self.line, &mut self.held[index].line);
+            self.finish(&finish, no_calls);
+            std::mem::swap(&mut self.line, &mut self.held[index].line);
+        }
+        while self.held.front().is_some_and(|held| held.finish.is_none()) {
+            let held = self.held.pop_front().expect("A held line is at the front!");
+            self.held_front += 1;
+            self.output
+                .write_all(&held.line)
+                .map_err(|error| format!("Could not write the output: {error}!"))?;
+        }
+        let keep = position.saturating_sub(self.max_lag);
+        self.no_calls = self.no_calls.split_off(&keep);
         Ok(())
     }
 
@@ -1247,9 +1478,16 @@ impl Writer<'_> {
     }
 }
 
-/// Copies a record's VCF line into `out` with each sample's FORMAT SITE_DP value replaced by the
-/// sample's of `site_dp`, written `.` when missing.
-fn stamp(line: &[u8], site_dp: &[i32], out: &mut Vec<u8>) {
+/// A line waiting to be written, with what finishes its AF while VarDict's counts where it counted
+/// the record's row are still to come.
+struct Held {
+    line: Vec<u8>,
+    finish: Option<Finish>,
+}
+
+/// Copies a record's VCF line into `out` with each sample's value of the FORMAT field `key` replaced
+/// by the sample's of `values`, written `.` when missing.
+fn stamp(line: &[u8], key: &[u8], values: &[i32], out: &mut Vec<u8>) {
     out.clear();
     let body = line.strip_suffix(b"\n").unwrap_or(line);
     let mut index = None;
@@ -1261,7 +1499,7 @@ fn stamp(line: &[u8], site_dp: &[i32], out: &mut Vec<u8>) {
             (8, _) => {
                 index = field
                     .split(|&byte| byte == b':')
-                    .position(|key| key == b"SITE_DP");
+                    .position(|field| field == key);
                 out.extend_from_slice(field);
             }
             (9.., Some(index)) => {
@@ -1273,7 +1511,7 @@ fn stamp(line: &[u8], site_dp: &[i32], out: &mut Vec<u8>) {
                         out.extend_from_slice(value);
                         continue;
                     }
-                    match site_dp.get(column - 9).filter(|depth| !depth.is_missing()) {
+                    match values.get(column - 9).filter(|value| !value.is_missing()) {
                         Some(depth) => out.extend_from_slice(depth.to_string().as_bytes()),
                         None => out.push(b'.'),
                     }
@@ -1322,6 +1560,7 @@ struct Extras<'e> {
     context: Option<&'e str>,
     reads: ReadEvidence,
     site_dp: &'e [i32],
+    dp_n: &'e [i32],
 }
 
 /// Builds one VCF record with a sample column per call, the tumor (or only) sample first; FILTER and
@@ -1457,6 +1696,7 @@ fn build_record<'w>(
         variant.push_format_integer("SV_DISCORDANT_READS", &each(&counts, |count| count.1))?;
     }
     variant.push_format_integer("SITE_DP", extras.site_dp)?;
+    variant.push_format_integer("DP_N", extras.dp_n)?;
 
     Ok(Some(variant))
 }
@@ -1828,6 +2068,7 @@ mod tests {
         let mut out = Vec::new();
         stamp(
             b"c\t5\t.\tA\tC\t.\t.\t.\tGT:DP:SITE_DP:AF\t0/1:30:.:0.5\t0/0:20:.:0\n",
+            b"SITE_DP",
             &[25, i32::missing()],
             &mut out,
         );
@@ -1835,7 +2076,7 @@ mod tests {
             out,
             b"c\t5\t.\tA\tC\t.\t.\t.\tGT:DP:SITE_DP:AF\t0/1:30:25:0.5\t0/0:20:.:0\n"
         );
-        stamp(b"c\t5\t.\tA\tC\t.\t.\t.\n", &[25], &mut out);
+        stamp(b"c\t5\t.\tA\tC\t.\t.\t.\n", b"SITE_DP", &[25], &mut out);
         assert_eq!(out, b"c\t5\t.\tA\tC\t.\t.\t.\n");
     }
 

@@ -72,6 +72,10 @@ fn inserts(call: &TumorOnlyVariant) -> bool {
 pub struct Counts {
     /// Whether VarDict labels the row Complex, as it overcounts such a row's REF reads.
     pub complex: bool,
+    /// Whether the row's counts leave the depth at its position unaccounted for: an insertion, a
+    /// call VarDict labels Complex whose REF and ALT differ in length, or a symbolic allele, whose
+    /// reads VarDict counts apart from DP. An MNV, which VarDict also labels Complex, does not.
+    pub unclosed: bool,
     /// The last base past the position that a deletion's or MNV's REF covers, or 0 for any other
     /// row. A `<DEL>` VarDict found in the reads' alignments, without split or discordant reads,
     /// spans to its END, as its reads cover its bases; one found by that evidence, and any other
@@ -113,6 +117,10 @@ impl Counts {
         let zero = [0; SAMPLES];
         let counts = Counts {
             complex: call.variant_type == "Complex",
+            unclosed: inserted
+                || (call.variant_type == "Complex"
+                    && call.ref_allele.len() != call.alt_allele.len())
+                || call.alt_allele.starts_with('<'),
             span_to: if span_to > position { span_to } else { 0 },
             ref_forward: each(|call| call.ref_forward),
             ref_reverse: each(|call| call.ref_reverse),
@@ -135,6 +143,7 @@ impl Counts {
     /// Appends the counts as bytes, which [`Counts::decode`] reads back.
     pub fn encode(&self, out: &mut Vec<u8>) {
         out.push(u8::from(self.complex));
+        out.push(u8::from(self.unclosed));
         out.extend_from_slice(&self.span_to.to_le_bytes());
         for values in self.values() {
             for value in values {
@@ -147,10 +156,11 @@ impl Counts {
     pub fn decode(bytes: &[u8]) -> Counts {
         let mut counts = Counts {
             complex: bytes[0] == 1,
-            span_to: u64::from_le_bytes(bytes[1..9].try_into().unwrap()),
+            unclosed: bytes[1] == 1,
+            span_to: u64::from_le_bytes(bytes[2..10].try_into().unwrap()),
             ..Counts::default()
         };
-        let (words, _) = bytes[9..].as_chunks::<4>();
+        let (words, _) = bytes[10..].as_chunks::<4>();
         let mut words = words.iter().map(|word| i32::from_le_bytes(*word));
         for values in counts.values_mut() {
             for value in values.iter_mut() {
@@ -191,6 +201,8 @@ struct Counted {
     /// Whether any row here is labeled Complex, whose REF reads VarDict can count again as its
     /// allele's.
     any_complex: bool,
+    /// Whether any row here leaves the position's depth unaccounted for.
+    unclosed: bool,
     /// That row's forward REF reads.
     ref_forward: PerSample,
     /// That row's reverse REF reads.
@@ -212,6 +224,7 @@ impl Counted {
         Counted {
             complex: counts.complex,
             any_complex: counts.complex,
+            unclosed: counts.unclosed,
             ref_forward: counts.ref_forward,
             ref_reverse: counts.ref_reverse,
             depth: counts.depth,
@@ -251,6 +264,7 @@ impl Counted {
             self.depth = other.depth;
         }
         self.any_complex |= other.complex;
+        self.unclosed |= other.unclosed;
         for sample in 0..SAMPLES {
             self.max_depth[sample] = self.max_depth[sample].max(other.depth[sample]);
             self.alt_reads[sample] += other.alt_reads[sample];
@@ -280,6 +294,13 @@ pub struct Site {
     /// Whether, without a row labeled Complex, the reads add up to more than the most depth of a
     /// row counted there in some sample, which VarDict's counts should not do.
     pub exceeds_depth: bool,
+    /// The most depth of a row counted there beyond the reads of `site_dp`: the N bases VarDict's
+    /// `-K` adds to DP, which no allele's reads count, or 0 without a row.
+    pub no_calls: PerSample,
+    /// Whether `no_calls` is measured: VarDict's rows there account for its depth, as no insertion,
+    /// Complex call other than an MNV or symbolic allele is counted there and no call spans it, or
+    /// no read covers it.
+    pub no_calls_measured: bool,
 }
 
 impl Site {
@@ -291,6 +312,8 @@ impl Site {
         depth: [0; SAMPLES],
         site_dp: [0; SAMPLES],
         exceeds_depth: false,
+        no_calls: [0; SAMPLES],
+        no_calls_measured: true,
     };
 }
 
@@ -344,6 +367,20 @@ impl Walk {
         }
     }
 
+    /// Whether the position's reads are only a reference-only row's REF reads, with nothing spanning
+    /// it, and the row's depth exceeds them in some sample: only the N calls VarDict's `-K` adds to
+    /// DP make up the difference there.
+    pub fn has_n_calls(&self) -> bool {
+        let Some(row) = &self.counted else {
+            return false;
+        };
+        !row.any_complex
+            && self.by_end.is_empty()
+            && (0..SAMPLES).all(|sample| row.alt_reads[sample] == 0)
+            && (0..SAMPLES)
+                .any(|sample| row.depth[sample] > row.ref_forward[sample] + row.ref_reverse[sample])
+    }
+
     /// What is known at the position the walk is at.
     pub fn site(&self) -> Site {
         match (&self.counted, self.by_end.is_empty()) {
@@ -355,6 +392,8 @@ impl Walk {
                     depth: row.depth,
                     site_dp: [0; SAMPLES],
                     exceeds_depth: false,
+                    no_calls: [0; SAMPLES],
+                    no_calls_measured: !row.unclosed && self.by_end.is_empty(),
                 };
                 for sample in 0..SAMPLES {
                     let reads = row.ref_forward[sample]
@@ -367,6 +406,7 @@ impl Walk {
                         site.exceeds_depth |= reads > row.max_depth[sample];
                         reads
                     };
+                    site.no_calls[sample] = (row.max_depth[sample] - site.site_dp[sample]).max(0);
                     site.ref_forward[sample] += row.inserted_forward[sample];
                     site.ref_reverse[sample] += row.inserted_reverse[sample];
                 }
@@ -379,6 +419,8 @@ impl Walk {
                 depth: self.reads,
                 site_dp: self.reads,
                 exceeds_depth: false,
+                no_calls: [0; SAMPLES],
+                no_calls_measured: false,
             },
             (None, true) => Site::NO_READS,
         }
@@ -536,6 +578,66 @@ mod tests {
         assert_eq!(
             site_dps(&rows, 5..=11),
             vec![300, 300, 100, 100, 300, 300, 0]
+        );
+    }
+
+    #[test]
+    fn test_no_calls_are_the_depth_beyond_the_reads_counted_at_a_position() {
+        let rows = [
+            call(5, "C", "A", "C/A", 104, 70, 20),
+            call(5, "C", "T", "C/T", 104, 70, 10),
+            call(6, "CA", "C", "-1", 50, 40, 6),
+            call(7, "A", "A", "A/A", 49, 40, 0),
+        ];
+        let rows: Vec<&[TumorOnlyVariant]> = rows.iter().map(std::slice::from_ref).collect();
+        let no_calls: Vec<i32> = walk(&rows, 4..=8)
+            .iter()
+            .map(|site| site.no_calls[0])
+            .collect();
+        assert_eq!(no_calls, vec![0, 4, 0, 4, 0]);
+    }
+
+    #[test]
+    fn test_n_calls_are_seen_only_at_a_lone_reference_only_row_with_depth_beyond_its_reads() {
+        let rows = [
+            call(5, "C", "C", "C/C", 52, 50, 0),
+            call(6, "C", "A", "C/A", 60, 50, 6),
+            call(7, "CA", "C", "-1", 40, 30, 5),
+            call(8, "A", "A", "A/A", 45, 40, 0),
+            call(10, "T", "T", "T/T", 30, 30, 0),
+        ];
+        let rows: Vec<&[TumorOnlyVariant]> = rows.iter().map(std::slice::from_ref).collect();
+        let mut walk = Walk::default();
+        let mut seen = Vec::new();
+        for position in 4..=10 {
+            walk.at(position);
+            for row in rows.iter().filter(|row| Counts::of(row).0 == position) {
+                walk.add(&Counts::of(row).1);
+            }
+            seen.push(walk.has_n_calls());
+        }
+        assert_eq!(seen, vec![false, true, false, false, false, false, false]);
+    }
+
+    #[test]
+    fn test_no_calls_are_measured_only_where_the_rows_account_for_the_depth() {
+        let rows = [
+            call(5, "C", "A", "C/A", 104, 70, 20),
+            call(6, "C", "CTT", "C/+2", 90, 70, 10),
+            call(7, "CAG", "C", "-2", 60, 50, 6),
+            call(9, "G", "G", "G/G", 60, 54, 0),
+            call(10, "T", "T", "T/T", 58, 57, 0),
+            call(11, "GA", "TT", "GA/TT", 50, 40, 8),
+            call(13, "AC", "GTT", "AC/GTT", 50, 40, 8),
+        ];
+        let rows: Vec<&[TumorOnlyVariant]> = rows.iter().map(std::slice::from_ref).collect();
+        let measured: Vec<bool> = walk(&rows, 5..=13)
+            .iter()
+            .map(|site| site.no_calls_measured)
+            .collect();
+        assert_eq!(
+            measured,
+            vec![true, false, true, true, false, true, true, false, false]
         );
     }
 

@@ -392,10 +392,10 @@ impl<'a> TumorOnlyVariant<'a> {
     /// Return the "AF" formatted VCF field for this record: the ALT depth over DP at full precision,
     /// clamped to [0, 1], and missing without an ALT allele or without depth.
     pub fn af_value(&self) -> f32 {
-        if self.ref_allele == self.alt_allele || self.depth <= 0 {
+        if self.ref_allele == self.alt_allele {
             return f32::missing();
         }
-        (self.alt_depth as f64 / self.depth as f64).clamp(0.0, 1.0) as f32
+        allele_frequency(self.alt_depth, self.depth)
     }
 
     /// Return the VCF-valid alternate allele for this record.
@@ -729,6 +729,15 @@ impl<'a> TumorNormalVariant<'a> {
     }
 }
 
+/// The fraction of a depth that ALT reads make up, at full precision and clamped to [0, 1], as
+/// VarDict's ALT count can exceed its depth, or missing without depth.
+pub fn allele_frequency(alt: i32, depth: i32) -> f32 {
+    if depth <= 0 {
+        return f32::missing();
+    }
+    (alt as f64 / depth as f64).clamp(0.0, 1.0) as f32
+}
+
 /// Return the "TUMOR_NORMAL_FISHER_P" INFO field for a tumor and normal call: the one-sided Fisher
 /// exact p-value that the ALT reads make up more of the tumor's depth than of the normal's.
 pub fn tumor_normal_fisher_p_value(tumor: &TumorOnlyVariant, normal: &TumorOnlyVariant) -> f32 {
@@ -858,8 +867,8 @@ fn vcf_header(samples: &[&str], filters: &FilterThresholds, fix: Option<&LeakyMn
     add_format(&mut header, "ADF", format::Number::ReferenceAlternateBases, format::Type::Integer, r#"Reads on the forward strand (SAM flag 0x10 unset) supporting REF then ALT, the forward half of AD as VarDict counts it: REF is counted where AD's is (sometimes the following base), is missing where AD's is and is the only value when there is no ALT allele. When VarDict runs with -u, overlapping mates count only through the reverse read."#);
     add_format(&mut header, "ADR", format::Number::ReferenceAlternateBases, format::Type::Integer, r#"Reads on the reverse strand (SAM flag 0x10 set) supporting REF then ALT, the reverse half of AD as VarDict counts it: REF is counted where AD's is (sometimes the following base), is missing where AD's is and is the only value when there is no ALT allele. When VarDict runs with -u, overlapping mates count only through the reverse read."#);
     add_format(&mut header, "STRAND_BIAS_FISHER_P", format::Number::AlternateBases, format::Type::Float, r#"Two-sided Fisher exact p-value that the ALT allele's forward/reverse read split differs from REF's, from VarDict's table of REF and ALT reads by SAM strand, not a test against 50:50; its REF counts are VarDict's, including the overcount on Complex calls. Computed by vartovcf at full precision rather than read from VarDictJava's -fisher column, which rounds it to 5 decimals; stored as a 32-bit float, so values below about 1e-45 read 0. Missing when no read carries the ALT allele."#);
-    add_format(&mut header, "DP", format::Number::Count(1), format::Type::Integer, r#"Read depth as VarDict counts it at the variant's first internal base where VarDict placed the variant, which is POS+1 for a deletion that normalization did not move left, the denominator of FORMAT AF and usually of VarDict's own AF: reads with any base quality, reads whose deletion spans the base, reference-matching soft-clipped bases, reads VarDict reassigned by realignment, and N calls only under -K; overlapping mates count twice unless VarDict ran with -u or -UN, and an insertion at the same position can make it the following base's depth. REF and ALT depths need not sum to DP."#);
-    add_format(&mut header, "AF", format::Number::AlternateBases, format::Type::Float, r#"Fraction of reads carrying the ALT allele, AD[1] / DP, computed by vartovcf at full precision and clamped to [0, 1] because VarDict's ALT count can exceed DP; AD and DP keep the raw counts. VarDict's own AF column is rounded to 4 decimals and its denominator can differ from DP, for example at a position shared with an insertion. Missing when there is no ALT allele or DP is 0."#);
+    add_format(&mut header, "DP", format::Number::Count(1), format::Type::Integer, r#"Read depth as VarDict counts it at the variant's first internal base where VarDict placed the variant, which is POS+1 for a deletion that normalization did not move left, the denominator of FORMAT AF, less DP_N when present, and usually of VarDict's own AF: reads with any base quality, reads whose deletion spans the base, reference-matching soft-clipped bases, reads VarDict reassigned by realignment, and N calls only under -K; overlapping mates count twice unless VarDict ran with -u or -UN, and an insertion at the same position can make it the following base's depth. REF and ALT depths need not sum to DP."#);
+    add_format(&mut header, "AF", format::Number::AlternateBases, format::Type::Float, r#"Fraction of reads carrying the ALT allele, AD[1] / DP, computed by vartovcf at full precision and clamped to [0, 1] because VarDict's ALT count can exceed DP; AD and DP keep the raw counts. When FORMAT DP_N is present, the denominator is DP less DP_N, never below AD[1], so AF matches a run without VarDict's -K wherever VarDict's rows account for every other read; GT and the FILTER labels held to an AF follow. VarDict's own AF column is rounded to 4 decimals and its denominator can differ from DP, for example at a position shared with an insertion. Missing when there is no ALT allele or DP is 0."#);
     let hicnt = "ALT reads whose per-read variant quality, the one QMEAN averages (the base's quality for SNVs, the better flanking base's for deletions and so on), is at least VarDict's -q; mapping quality is not considered. Missing when there is no ALT allele.";
     let hicnt_tumor_normal = if tumor_normal {
         " VarDict does not print this count for a tumor-normal pair, so vartovcf recovers it from AD[1] and VarDict's SN (these reads over the ALT reads below -q, to 3 decimals): 0 when AD[1] is 0, missing unless exactly one count reproduces SN (several can once a thousand or more ALT reads fall below -q), and missing when SN may be the other sample's, as VarDict copies SN to a sample whose counts it fills in by subtraction when it re-calls a long indel on both samples' pooled reads and labels it Germline."
@@ -881,7 +890,8 @@ fn vcf_header(samples: &[&str], filters: &FilterThresholds, fix: Option<&LeakyMn
     if matches!(fix, Some(LeakyMnvFix::Reads)) {
         add_format(&mut header, "MNV_MOVED_READS", format::Number::AlternateBases, format::Type::Integer, MNV_MOVED_READS_DESCRIPTION);
     }
-    add_format(&mut header, "SITE_DP", format::Number::Count(1), format::Type::Integer, r#"Read depth at POS, the same on every record at the position, written after every other FORMAT field: the reads VarDict counted there as REF or as any allele, an insertion's once although VarDict takes them from REF, with the reads of each deletion, MNV or Complex call VarDict counted at an earlier base whose REF covers POS, including a <DEL> VarDict found in the reads' alignments, but not one it found by split and discordant reads, nor any other symbolic allele, whose reads do not cover its bases. Where a row labeled Complex was counted at POS, no more than the most DP of VarDict's rows there, as VarDict can count a Complex call's reads as REF too; elsewhere the sum is kept even above DP, and vartovcf warns of each such position. Counted in VarDict's coordinates, so a record normalization moved takes the depth where it lands, and missing where VarDict counted no row at POS. Complete only for VarDict's pileup (-p) output, as VarDict otherwise leaves out the alleles failing its -f, -q and -r and writes no row at a deletion's base before. Unlike DP, it does not depend on the record it is written on, so one record per position can be summed without double counting; AD[1] / SITE_DP is the ALT allele's share of it, except for a deletion, whose AD VarDict counts at its first deleted base. Where VarDict regions overlap, the first region that counted a row at the position gives it."#);
+    add_format(&mut header, "SITE_DP", format::Number::Count(1), format::Type::Integer, r#"Read depth at POS, the same on every record at the position, written after every other FORMAT field but DP_N: the reads VarDict counted there as REF or as any allele, an insertion's once although VarDict takes them from REF, with the reads of each deletion, MNV or Complex call VarDict counted at an earlier base whose REF covers POS, including a <DEL> VarDict found in the reads' alignments, but not one it found by split and discordant reads, nor any other symbolic allele, whose reads do not cover its bases. Where a row labeled Complex was counted at POS, no more than the most DP of VarDict's rows there, as VarDict can count a Complex call's reads as REF too; elsewhere the sum is kept even above DP, and vartovcf warns of each such position. Counted in VarDict's coordinates, so a record normalization moved takes the depth where it ends up, and missing where VarDict counted no row at POS. Complete only for VarDict's pileup (-p) output, as VarDict otherwise leaves out the alleles failing its -f, -q and -r and writes no row at a deletion's base before. Unlike DP, it does not depend on the record it is written on, so one record per position can be summed without double counting; AD[1] / SITE_DP is the ALT allele's share of it, except for a deletion, whose AD VarDict counts at its first deleted base. Where VarDict regions overlap, the first region that counted a row at the position gives it."#);
+    add_format(&mut header, "DP_N", format::Number::Count(1), format::Type::Integer, r#"N calls VarDict's -K added to DP where VarDict counted this record's row, in VarDict's coordinates: the most DP of VarDict's rows there beyond the reads they count as REF or an allele. Written after every other FORMAT field. Missing unless VarDict ran with -K, which vartovcf tells from its pileup (-p) output, as at a position whose only row is reference-only, with no call spanning it, DP exceeds the REF reads only by N calls. Missing too where VarDict's rows there do not account for its DP, as where it counted an insertion, a Complex call other than an MNV or a symbolic allele or a call spans the position, and there AF stays AD[1] / DP. Where it is written it can miss an N call in a read that carries an indel beside it, which VarDict counts as the indel's."#);
     add_alternative_allele(&mut header, "DEL", r#"Deletion relative to the reference."#);
     add_alternative_allele(&mut header, "DUP", r#"Region of elevated copy number relative to the reference."#);
     add_alternative_allele(&mut header, "INV", r#"Inversion of reference sequence."#);
@@ -1517,7 +1527,7 @@ mod tests {
         let (header, text) = read_back(&header, &file);
         let records: Vec<&str> = text.lines().filter(|line| line.starts_with("##")).collect();
         let samples: Vec<&[u8]> = header.sample_names().iter().map(|s| s.as_bytes()).collect();
-        assert_eq!(records.len(), 30);
+        assert_eq!(records.len(), 31);
         assert_eq!(samples.len(), 1);
         assert!(samples.iter().all(|&s| s == "dna00001".as_bytes()));
     }

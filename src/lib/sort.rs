@@ -16,6 +16,10 @@ pub const MAX_BYTES: usize = 64 << 20;
 /// as their last rows are still held while the records fill.
 pub const MAX_ROW_BYTES: usize = MAX_BYTES / 4;
 
+/// The most memory the counts sorted to tell whether VarDict ran with `-K` are held in before they
+/// spill, a quarter of the records', as they fill beside them.
+pub const MAX_COUNT_BYTES: usize = MAX_BYTES / 4;
+
 /// The kinds of entries, in the order they come at one position.
 const REGION: u8 = 0;
 const COUNTS: u8 = 1;
@@ -114,6 +118,8 @@ pub enum Entry<'a> {
         position: u64,
         /// Whether the record has no ALT allele.
         reference_only: bool,
+        /// What finishes the record's DP_N and AF, as its writer encoded it.
+        finish: &'a [u8],
         /// The VCF line.
         line: &'a [u8],
     },
@@ -184,7 +190,18 @@ impl Entry<'_> {
 impl RecordSorter {
     /// Makes a sorter that spills to a private directory inside `tmp_dir`.
     pub fn new(tmp_dir: &Path) -> Result<Self, String> {
-        let config = Config::default().max_bytes(MAX_BYTES).tmp_dir(tmp_dir);
+        Self::holding(tmp_dir, MAX_BYTES)
+    }
+
+    /// Makes a sorter for counts alone, which holds less before it spills.
+    pub fn for_counts(tmp_dir: &Path) -> Result<Self, String> {
+        Self::holding(tmp_dir, MAX_COUNT_BYTES)
+    }
+
+    /// Makes a sorter that holds up to `max_bytes` before it spills to a private directory inside
+    /// `tmp_dir`.
+    fn holding(tmp_dir: &Path, max_bytes: usize) -> Result<Self, String> {
+        let config = Config::default().max_bytes(max_bytes).tmp_dir(tmp_dir);
         let sorter = Sorter::new(config).map_err(describe)?;
         Ok(RecordSorter {
             sorter,
@@ -206,8 +223,15 @@ impl RecordSorter {
         self.value.extend_from_slice(&position.to_le_bytes());
     }
 
-    /// Adds a record's VCF line under the call it makes, ranked against the call's other records.
-    pub fn push(&mut self, call: SortKey, rank: Rank, line: &[u8]) -> Result<(), String> {
+    /// Adds a record's VCF line under the call it makes, ranked against the call's other records,
+    /// with the bytes of what finishes its DP_N and AF.
+    pub fn push(
+        &mut self,
+        call: SortKey,
+        rank: Rank,
+        finish: &[u8],
+        line: &[u8],
+    ) -> Result<(), String> {
         self.begin(call.rid, call.pos + 1, RECORD);
         key::push_bytes(&mut self.key, call.ref_allele);
         key::push_bytes(&mut self.key, call.alt_allele);
@@ -229,6 +253,9 @@ impl RecordSorter {
             start: rank.start,
         };
         row.encode(&mut self.value);
+        let finish_length = u32::try_from(finish.len()).map_err(|_| describe_length())?;
+        self.value.extend_from_slice(&finish_length.to_le_bytes());
+        self.value.extend_from_slice(finish);
         self.value.extend_from_slice(line);
         self.sorter.push(&self.key, &self.value).map_err(describe)
     }
@@ -310,6 +337,16 @@ impl Entries {
         let value = &self.value;
         let rid = u32::from_le_bytes(value[1..5].try_into().unwrap());
         let position = u64::from_le_bytes(value[5..13].try_into().unwrap());
+        let lines = 18 + Row::LENGTH;
+        let (finish, line) = if value[0] == RECORD {
+            let length = u32::from_le_bytes(value[lines..lines + 4].try_into().unwrap()) as usize;
+            (
+                &value[lines + 4..lines + 4 + length],
+                &value[lines + 4 + length..],
+            )
+        } else {
+            (&value[..0], &value[..0])
+        };
         let entry = match value[0] {
             REGION => Entry::Region {
                 rid,
@@ -327,14 +364,15 @@ impl Entries {
                 rid,
                 position,
                 kept: self.kept,
-                dropped: Row::decode(&value[18..18 + Row::LENGTH]),
-                line: &value[18 + Row::LENGTH..],
+                dropped: Row::decode(&value[18..lines]),
+                line,
             },
             _ => Entry::Record {
                 rid,
                 position,
                 reference_only: value[13] == 1,
-                line: &value[18 + Row::LENGTH..],
+                finish,
+                line,
             },
         };
         Ok(Some(entry))
@@ -514,7 +552,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let mut sorter = RecordSorter::new(dir.path()).unwrap();
         for (key, rank, line) in records {
-            sorter.push(*key, *rank, line.as_bytes()).unwrap();
+            sorter.push(*key, *rank, b"", line.as_bytes()).unwrap();
         }
         lines(sorter)
     }
@@ -564,11 +602,17 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let mut sorter = RecordSorter::new(dir.path()).unwrap();
         let call = key(0, 100, "AT", "A");
-        sorter.push(call, rank(1, 5, 100, 4), b"shifted\n").unwrap();
-        sorter.push(call, rank(2, 50, 100, 1), b"later\n").unwrap();
-        sorter.push(call, rank(1, 20, 100, 1), b"best\n").unwrap();
         sorter
-            .push(key(0, 100, "A", "C"), rank(1, 3, 100, 1), b"other\n")
+            .push(call, rank(1, 5, 100, 4), b"", b"shifted\n")
+            .unwrap();
+        sorter
+            .push(call, rank(2, 50, 100, 1), b"", b"later\n")
+            .unwrap();
+        sorter
+            .push(call, rank(1, 20, 100, 1), b"", b"best\n")
+            .unwrap();
+        sorter
+            .push(key(0, 100, "A", "C"), rank(1, 3, 100, 1), b"", b"other\n")
             .unwrap();
         let mut entries = sorter.entries().unwrap();
         let mut read = Vec::new();
@@ -585,6 +629,7 @@ mod tests {
             format!(
                 "{:?}",
                 Entry::Record {
+                    finish: b"",
                     rid: 0,
                     position: 101,
                     reference_only: false,
@@ -620,10 +665,10 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let mut sorter = RecordSorter::new(dir.path()).unwrap();
         sorter
-            .push(key(0, 99, "A", "C"), rank(0, 0, 0, 0), b"record\n")
+            .push(key(0, 99, "A", "C"), rank(0, 0, 0, 0), b"", b"record\n")
             .unwrap();
         sorter
-            .push(key(0, 99, "A", ""), rank(0, 0, 0, 0), b"reference\n")
+            .push(key(0, 99, "A", ""), rank(0, 0, 0, 0), b"", b"reference\n")
             .unwrap();
         sorter.push_counts(0, 100, 2, b"second region").unwrap();
         sorter.push_counts(0, 100, 1, b"first region").unwrap();
@@ -653,6 +698,7 @@ mod tests {
             format!(
                 "{:?}",
                 Entry::Record {
+                    finish: b"",
                     rid: 0,
                     position: 100,
                     reference_only,
@@ -785,7 +831,7 @@ mod tests {
         let line = vec![b'x'; 1 << 16];
         for pos in (0..2048u64).rev() {
             sorter
-                .push(key(0, pos, "A", "C"), rank(0, 0, 0, 0), &line)
+                .push(key(0, pos, "A", "C"), rank(0, 0, 0, 0), b"", &line)
                 .unwrap();
         }
         assert!(sorter.sorter.runs() > 0);
