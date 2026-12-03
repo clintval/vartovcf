@@ -14,9 +14,7 @@ Convert variants from VarDict/VarDictJava into VCF v4.2/v4.3 format.
 Install with mamba, conda, or run directly with pixi:
 
 ```bash
-pixi exec \
-    -c conda-forge -c bioconda \
-    vartovcf --help
+pixi exec -c conda-forge -c bioconda vartovcf --help
 ```
 
 ## Features
