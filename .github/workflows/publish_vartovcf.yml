@@ -1,0 +1,153 @@
+name: publish vartovcf
+
+on:
+  push:
+    tags: '[0-9]+.[0-9]+.[0-9]+'
+
+permissions: {}
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  on-main-branch-check:
+    name: on-main-branch-check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read  # to check out the repository and its history
+    steps:
+      - name: Stop following the remote HEAD so the tag check sees every branch
+        run: git config --global remote.origin.followRemoteHEAD never
+
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check that the tag is on the main branch
+        uses: rickstaa/action-contains-tag@a9ff27d505ba2bf074a2ebb48b208e76d35ff308 # v1.2.10
+        id: contains_tag
+        with:
+          reference: "main"
+          tag: "${{ github.ref_name }}"
+
+      - name: Fail when the tag is not on the main branch
+        if: ${{ steps.contains_tag.outputs.retval != 'true' }}
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          echo "::error::The tag $TAG is not on the main branch"
+          exit 1
+
+      - name: Check that the tag matches the package version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          if [ "$TAG" != "$version" ]; then
+            echo "::error::The tag $TAG does not match the version $version in Cargo.toml"
+            exit 1
+          fi
+
+  tests:
+    name: tests
+    needs: on-main-branch-check
+    permissions:
+      contents: read  # to check out the repository in the called workflow
+    uses: ./.github/workflows/rust.yml # zizmor: ignore[self-repository] GitHub does not document $/ for reusable workflows
+
+  publish-to-crates-io:
+    name: publish-to-crates-io
+    runs-on: ubuntu-latest
+    needs: tests
+    environment: crates-io
+    permissions:
+      contents: read  # to check out the repository
+      id-token: write  # to publish to crates.io as a trusted publisher
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the stable Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Check whether this version is already on crates.io
+        id: published
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          url="https://crates.io/api/v1/crates/vartovcf/$VERSION"
+          agent="vartovcf release (https://github.com/clintval/vartovcf)"
+          if curl --silent --fail --output /dev/null --user-agent "$agent" "$url"; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Get a short-lived token from crates.io
+        if: ${{ steps.published.outputs.exists == 'false' }}
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+
+      - name: Publish to crates.io
+        if: ${{ steps.published.outputs.exists == 'false' }}
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish --locked
+
+  make-changelog:
+    name: make-changelog
+    runs-on: ubuntu-latest
+    needs: publish-to-crates-io
+    permissions:
+      contents: read  # to check out the tagged commit and its history
+    outputs:
+      release_body: ${{ steps.git-cliff.outputs.content }}
+    steps:
+      - name: Check out the repository at the tagged commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ github.ref_name }}
+          persist-credentials: false
+
+      - name: Generate a changelog
+        uses: orhun/git-cliff-action@a9a95522b26fe6403f7bb24031f21fb573d0f5ff # v4.9.1
+        id: git-cliff
+        with:
+          config: Cargo.toml
+          args: --latest --verbose
+        env:
+          GITHUB_REPO: ${{ github.repository }}
+
+  make-github-release:
+    name: make-github-release
+    runs-on: ubuntu-latest
+    environment: github
+    permissions:
+      contents: write  # to create the GitHub release
+    needs: make-changelog
+    steps:
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          NOTES: ${{ needs.make-changelog.outputs.release_body }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "The release $TAG already exists, so its notes are kept"
+          elif [ -z "$(printf %s "$NOTES" | tr -d '[:space:]')" ]; then
+            echo "::error::git-cliff found no changes for this release"
+            exit 1
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" --notes "$NOTES"
+          fi

@@ -13,6 +13,41 @@ documentation = "https://github.com/clintval/vartovcf/blob/main/README.md"
 categories = ["command-line-utilities", "science::bioinformatics"]
 keywords = ["bioinformatics", "variant", "vcf", "vardict", "vardictjava"]
 
+[package.metadata.git-cliff.changelog]
+header = ""
+trim = true
+body = """
+{% for group, commits in commits | group_by(attribute="group") %}
+    ## {{ group | upper_first }}
+    {% for commit in commits %}
+        - {{ commit.message | upper_first }} ({{ commit.id | truncate(length=8, end="") }})\
+    {% endfor %}
+{% endfor %}\n
+"""
+
+[package.metadata.git-cliff.git]
+conventional_commits = true
+commit_preprocessors = [{ pattern = '^Merge pull request #[0-9]+ from [^\n]+\n\n', replace = "" }]
+commit_parsers = [
+    { message = "^[a-z]+(\\(.+\\))?!:", group = "Breaking" },
+    { message = "^security*", group = "Security" },
+    { message = "^feat*", group = "Features" },
+    { message = "^fix*", group = "Bug Fixes" },
+    { message = "^docs*", group = "Documentation" },
+    { message = "^perf*", group = "Performance" },
+    { message = "^refactor*", group = "Refactor" },
+    { message = "^style*", group = "Styling" },
+    { message = "^test*", group = "Testing" },
+    { message = "^build*", group = "Build" },
+    { message = "^ci", group = "Continuous Integration" },
+    { message = "^revert*", group = "Reverts" },
+    { message = "^chore\\(release\\):*", skip = true },
+    { message = "^chore\\(deps\\)", skip = true },
+    { message = "^chore*", group = "Miscellaneous Tasks" },
+    { body = ".*security", group = "Security" },
+]
+filter_commits = false
+
 [profile.release]
 lto = "fat"
 codegen-units = 1
