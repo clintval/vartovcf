@@ -517,7 +517,7 @@ fn read_weighted_mean(
         .iter()
         .map(|row| row.alt_depth as f64 * value(row) as f64)
         .sum();
-    (reads > 0.0).then(|| (total / reads) as f32)
+    (reads > 0.0).then_some((total / reads) as f32)
 }
 
 #[cfg(test)]
